@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { listServerDir, type ServerFsEntry } from '../api/client'
 
 export type ServerFileMode = 'open-file' | 'open-files' | 'open-dir' | 'save-file'
@@ -30,6 +30,8 @@ export function ServerFileModal({
   const [fileName, setFileName] = useState(defaultFileName)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  const onConfirmRef = useRef(onConfirm)
+  onConfirmRef.current = onConfirm
 
   const browse = useCallback(async (targetPath?: string) => {
     setLoading(true)
@@ -40,8 +42,20 @@ export function ServerFileModal({
       setPathInput(res.path)
       setParentDir(res.parent)
       setEntries(mode === 'open-dir' ? res.entries.filter(e => e.is_dir) : res.entries)
-      setSelectedPaths([])
       lastVisitedDir = res.path
+      if (res.file) {
+        if (mode === 'open-file' || mode === 'open-files') {
+          onConfirmRef.current([res.file])
+          return
+        }
+        if (mode === 'save-file') {
+          const baseName = res.file.split(/[\\/]/).pop() ?? res.file
+          setFileName(baseName)
+          setSelectedPaths([res.file])
+          return
+        }
+      }
+      setSelectedPaths([])
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     } finally {
@@ -106,6 +120,9 @@ export function ServerFileModal({
     }
   }
 
+  const typedPath = pathInput.trim()
+  const hasTypedPath = Boolean(typedPath && typedPath !== currentDir)
+
   const handleConfirm = () => {
     if (mode === 'open-dir') {
       onConfirm([selectedPaths[0] || currentDir])
@@ -122,14 +139,20 @@ export function ServerFileModal({
     }
     if (selectedPaths.length > 0) {
       onConfirm(selectedPaths)
+      return
+    }
+    if (hasTypedPath) {
+      void browse(typedPath)
     }
   }
 
-  const canConfirm = mode === 'open-dir'
-    ? Boolean(currentDir)
-    : mode === 'save-file'
-      ? Boolean(currentDir && fileName.trim())
-      : selectedPaths.length > 0
+  const canConfirm = !loading && (
+    mode === 'open-dir'
+      ? Boolean(currentDir)
+      : mode === 'save-file'
+        ? Boolean(currentDir && fileName.trim())
+        : selectedPaths.length > 0 || hasTypedPath
+  )
 
   const confirmLabel = mode === 'save-file'
     ? 'Save'
@@ -166,9 +189,14 @@ export function ServerFileModal({
           <input
             type="text"
             value={pathInput}
-            onChange={e => setPathInput(e.target.value)}
+            onChange={e => {
+              setPathInput(e.target.value)
+              if (mode === 'open-file' || mode === 'open-files') {
+                setSelectedPaths([])
+              }
+            }}
             style={pathInputStyle}
-            placeholder="/path/on/server"
+            placeholder={mode === 'open-dir' ? '/path/on/server' : '/path/to/folder or file'}
           />
           <button type="submit" disabled={loading} style={smallBtnStyle}>Go</button>
         </form>

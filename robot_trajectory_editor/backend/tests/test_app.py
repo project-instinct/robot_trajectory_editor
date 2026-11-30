@@ -236,8 +236,28 @@ def test_server_file_explorer_list_load_save_and_robot(tmp_path, monkeypatch):
     # Directory listing with extension filter
     res = client.get(f"/api/fs/list?path={subdir}&ext=.npz")
     assert res.status_code == 200
-    names = [e["name"] for e in res.get_json()["entries"]]
+    body = res.get_json()
+    names = [e["name"] for e in body["entries"]]
     assert names == ["walk.npz"]
+    assert "file" not in body
+
+    # Direct file path returns parent directory listing plus resolved file
+    file_res = client.get(f"/api/fs/list?path={npz_file}&ext=.npz")
+    assert file_res.status_code == 200
+    file_body = file_res.get_json()
+    assert file_body["file"] == str(npz_file)
+    assert file_body["path"] == str(subdir)
+    assert [e["name"] for e in file_body["entries"]] == ["walk.npz"]
+
+    # Direct file path with mismatched extension is rejected
+    bad_ext = client.get(f"/api/fs/list?path={subdir / 'notes.txt'}&ext=.npz")
+    assert bad_ext.status_code == 400
+    assert "Unsupported file type" in bad_ext.get_json()["error"]
+
+    # Nonexistent path is rejected
+    missing = client.get(f"/api/fs/list?path={subdir / 'missing.npz'}&ext=.npz")
+    assert missing.status_code == 400
+    assert "Path not found" in missing.get_json()["error"]
 
     # Load by file path and by folder
     loaded = client.post("/api/fs/trajectory/load", json={"paths": [str(npz_file)]})

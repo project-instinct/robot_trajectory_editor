@@ -369,12 +369,20 @@ def fs_list():
         return denied
 
     raw_path = request.args.get("path", "").strip()
-    target_dir = os.path.abspath(os.path.expanduser(raw_path)) if raw_path else os.getcwd()
-    if not os.path.isdir(target_dir):
-        return jsonify({"error": f"Directory not found: {target_dir}"}), 400
-
+    target = os.path.abspath(os.path.expanduser(raw_path)) if raw_path else os.getcwd()
     ext_param = request.args.get("ext", "").strip()
     exts = tuple(e.strip().lower() for e in ext_param.split(",") if e.strip()) if ext_param else ()
+
+    selected_file: str | None = None
+    if os.path.isfile(target):
+        if exts and not target.lower().endswith(exts):
+            return jsonify({"error": f"Unsupported file type (expected {', '.join(exts)}): {target}"}), 400
+        selected_file = target
+        target_dir = os.path.dirname(target)
+    elif os.path.isdir(target):
+        target_dir = target
+    else:
+        return jsonify({"error": f"Path not found: {target}"}), 400
 
     entries = []
     try:
@@ -399,11 +407,14 @@ def fs_list():
 
     entries.sort(key=lambda item: (not bool(item["is_dir"]), str(item["name"]).lower()))
     parent = os.path.dirname(target_dir)
-    return jsonify({
+    response: dict[str, object] = {
         "path": target_dir,
         "parent": parent if parent != target_dir else None,
         "entries": entries,
-    })
+    }
+    if selected_file is not None:
+        response["file"] = selected_file
+    return jsonify(response)
 
 
 @app.route("/api/fs/trajectory/load", methods=["POST"])

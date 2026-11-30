@@ -176,6 +176,7 @@ export interface ServerFsListResponse {
   path: string
   parent: string | null
   entries: ServerFsEntry[]
+  file?: string
 }
 
 export async function listServerDir(path?: string, exts?: string[]): Promise<ServerFsListResponse> {
