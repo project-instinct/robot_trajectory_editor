@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from npz_io import parse_npz, serialize_npz
+from npz_io import parse_npz, parse_object_npz, serialize_npz
 
 
 def make_synthetic_payload(frame_count=10, joint_count=7):
@@ -117,3 +117,82 @@ def test_parse_rejects_pickle_object_arrays():
     )
     with pytest.raises(ValueError, match="allow_pickle"):
         parse_npz(buf.getvalue())
+
+
+def test_parse_object_npz_multi_object_and_no_pos_scaling():
+    import io
+
+    buf = io.BytesIO()
+    pos = np.array(
+        [
+            [[1.0, 2.0, 3.0], [-1.0, 0.5, 0.25]],
+            [[1.5, 2.5, 3.5], [-0.5, 1.0, 0.75]],
+        ],
+        dtype=np.float32,
+    )
+    quat = np.array(
+        [
+            [[1.0, 0.0, 0.0, 0.0], [0.70710677, 0.0, 0.0, 0.70710677]],
+            [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]],
+        ],
+        dtype=np.float32,
+    )
+    np.savez(
+        buf,
+        framerate=np.array(30.0, dtype=np.float32),
+        object_names=np.array(["crate", "table"]),
+        object_pos_w=pos,
+        object_quat_w=quat,
+    )
+    result = parse_object_npz(buf.getvalue())
+    assert result["framerate"] == 30.0
+    assert result["object_names"] == ["crate", "table"]
+    assert "object_scale" not in result
+    # object_pos_w and object_quat_w must be preserved unmodified.
+    np.testing.assert_allclose(result["object_pos_w"], pos)
+    np.testing.assert_allclose(result["object_quat_w"], quat)
+
+
+def test_parse_and_serialize_embedded_object_trajectory_roundtrip():
+    payload = make_synthetic_payload(frame_count=5, joint_count=3)
+    payload["object_names"] = ["box", "chair"]
+    payload["object_pos_w"] = np.random.randn(5, 2, 3).astype(np.float32).tolist()
+    payload["object_quat_w"] = np.tile(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32), (5, 2, 1)).tolist()
+
+    npz_bytes = serialize_npz(payload)
+    result = parse_npz(npz_bytes)
+
+    assert result["object_names"] == ["box", "chair"]
+    assert "object_scale" not in result
+    np.testing.assert_allclose(result["object_pos_w"], payload["object_pos_w"], rtol=1e-6)
+    np.testing.assert_allclose(result["object_quat_w"], payload["object_quat_w"], rtol=1e-6)
+
+
+def test_object_npz_rejects_bad_shapes_and_partial_keys():
+    import io
+
+    # object_pos_w must have shape (T, num_objects, 3)
+    buf = io.BytesIO()
+    np.savez(
+        buf,
+        framerate=np.array(30.0, dtype=np.float32),
+        object_names=np.array(["crate"]),
+        object_pos_w=np.zeros((2, 3), dtype=np.float32),
+        object_quat_w=np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (2, 1, 1)),
+    )
+    with pytest.raises(ValueError, match="object_pos_w"):
+        parse_object_npz(buf.getvalue())
+
+    # Partial embedded keys in robot trajectory should raise
+    buf2 = io.BytesIO()
+    np.savez(
+        buf2,
+        framerate=np.array(30.0, dtype=np.float32),
+        joint_names=np.array(["j0"]),
+        joint_pos=np.zeros((2, 1), dtype=np.float32),
+        base_pos_w=np.zeros((2, 3), dtype=np.float32),
+        base_quat_w=np.tile(np.array([1, 0, 0, 0], dtype=np.float32), (2, 1)),
+        object_names=np.array(["crate"]),
+    )
+    with pytest.raises(ValueError, match="Incomplete embedded object trajectory"):
+        parse_npz(buf2.getvalue())

@@ -11,9 +11,23 @@ import {
   loadServerTerrain,
   saveServerTerrain,
   selectServerRobotUrdf,
+  loadServerObject,
+  loadServerObjectMesh,
 } from '../api/client'
 import { loadTerrain, exportTerrainObj } from '../three/Terrain'
+import {
+  loadObjectMesh,
+  matchClientMeshFile,
+  parseObjectTrajectory,
+  type LoadedSceneObject,
+  type ObjectPose,
+} from '../three/SceneObject'
 import { HelpModal } from './HelpModal'
+import {
+  LoadObjectModal,
+  type ClientObjectLoadRequest,
+  type ServerObjectLoadRequest,
+} from './LoadObjectModal'
 import { ServerFileModal, type ServerFileMode } from './ServerFileModal'
 import {
   resizeTrajectoryListBox,
@@ -32,12 +46,18 @@ interface LeftPanelProps {
   onEditTerrain: () => void
   onRobotUploaded: (urdfPath?: string) => void
   onTrajectoryListWidthChange?: (requiredPanelWidth: number) => void
+  loadedObjects: LoadedSceneObject[]
+  onAddSceneObjects: (items: { meta: LoadedSceneObject; group: THREE.Group; poses: ObjectPose[] }[]) => void
+  onRemoveSceneObject: (id: string) => void
+  onClearSceneObjects: () => void
 }
 
 interface LoadedTrajectory {
   name: string
   /** File name without the .npz extension, used for exported segment files. */
   fileName: string
+  /** Absolute server path when loaded in server mode (used to default embedded mesh lookup to clip dir). */
+  serverPath?: string
   trajectory: Trajectory
 }
 
@@ -49,7 +69,19 @@ interface ServerPickerRequest {
   defaultFileName?: string
 }
 
-export function LeftPanel({ onLoadTerrain, terrain, onEditTerrain, onRobotUploaded, onTrajectoryListWidthChange }: LeftPanelProps) {
+let nextObjectCounter = 0
+
+export function LeftPanel({
+  onLoadTerrain,
+  terrain,
+  onEditTerrain,
+  onRobotUploaded,
+  onTrajectoryListWidthChange,
+  loadedObjects,
+  onAddSceneObjects,
+  onRemoveSceneObject,
+  onClearSceneObjects,
+}: LeftPanelProps) {
   const { setTrajectory, trajectory, setTrajectorySourceName, trajectorySourceName, fileExplorerSide } = useStore()
   const [loadedTrajectories, setLoadedTrajectories] = useState<LoadedTrajectory[]>([])
   const [selectedTrajectoryIndex, setSelectedTrajectoryIndex] = useState(0)
@@ -59,6 +91,8 @@ export function LeftPanel({ onLoadTerrain, terrain, onEditTerrain, onRobotUpload
   const [selectedUrdf, setSelectedUrdf] = useState('')
   const [loadError, setLoadError] = useState('')
   const [showHelp, setShowHelp] = useState(false)
+  const [objectModalMode, setObjectModalMode] = useState<'closed' | 'standalone' | 'embedded'>('closed')
+  const [lastServerMeshDir, setLastServerMeshDir] = useState('')
   const [terrainName, setTerrainName] = useState<string | null>(null)
   const [serverPicker, setServerPicker] = useState<ServerPickerRequest | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -325,6 +359,7 @@ export function LeftPanel({ onLoadTerrain, terrain, onEditTerrain, onRobotUpload
         const loaded: LoadedTrajectory[] = res.trajectories.map(item => ({
           name: item.name,
           fileName: baseNameOf(item.name),
+          serverPath: item.path,
           trajectory: Trajectory.fromJSON(item.data),
         }))
         if (loaded.length > 0) {
@@ -385,6 +420,81 @@ export function LeftPanel({ onLoadTerrain, terrain, onEditTerrain, onRobotUpload
     }
   }
 
+  const handleLoadClientObject = async (req: ClientObjectLoadRequest) => {
+    const tracks = parseObjectTrajectory(req.trajectory)
+    const built: { meta: LoadedSceneObject; group: THREE.Group; poses: ObjectPose[] }[] = []
+    for (const track of tracks) {
+      const meshFile = matchClientMeshFile(track.objectName, req.meshFiles)
+      if (!meshFile) {
+        throw new Error(`Missing mesh file for '${track.objectName}' (.obj, .stl, or .glb).`)
+      }
+      const lower = meshFile.name.toLowerCase()
+      const data = lower.endsWith('.obj') ? await meshFile.text() : await meshFile.arrayBuffer()
+      const colorIdx = nextObjectCounter++
+      const group = await loadObjectMesh(data, meshFile.name, colorIdx)
+      built.push({
+        meta: {
+          id: `obj-${colorIdx}-${Date.now()}`,
+          objectName: track.objectName,
+          meshName: meshFile.name,
+          trajectoryName: req.trajectoryName,
+          frameCount: track.poses.length,
+          embedded: req.embedded,
+        },
+        group,
+        poses: track.poses,
+      })
+    }
+    onAddSceneObjects(built)
+    setObjectModalMode('closed')
+  }
+
+  const handleLoadServerObject = async (req: ServerObjectLoadRequest) => {
+    if (req.meshDir) setLastServerMeshDir(req.meshDir)
+    const res = await loadServerObject({
+      trajectory_path: req.trajectoryPath,
+      object_names: req.embeddedTrajectory?.object_names,
+      mesh_dir: req.meshDir,
+      mesh_paths: req.meshPaths,
+    })
+    const trajData = req.embeddedTrajectory ?? res.trajectory
+    if (!trajData) {
+      throw new Error('Server did not return object trajectory data.')
+    }
+    const trajectoryName = req.trajectoryName ?? res.trajectory_name ?? 'object_trajectory.npz'
+    const tracks = parseObjectTrajectory(trajData)
+    const meshByName = new Map(res.meshes.map(m => [m.object_name, m]))
+    const built: { meta: LoadedSceneObject; group: THREE.Group; poses: ObjectPose[] }[] = []
+
+    for (const track of tracks) {
+      const resolved = meshByName.get(track.objectName)
+      if (!resolved) {
+        throw new Error(`Server did not resolve mesh for '${track.objectName}'.`)
+      }
+      const meshData = await loadServerObjectMesh(resolved.mesh_path)
+      const colorIdx = nextObjectCounter++
+      const group = await loadObjectMesh(meshData, resolved.mesh_name, colorIdx)
+      built.push({
+        meta: {
+          id: `obj-${colorIdx}-${Date.now()}`,
+          objectName: track.objectName,
+          meshName: resolved.mesh_name,
+          trajectoryName,
+          frameCount: track.poses.length,
+          embedded: Boolean(req.embeddedTrajectory),
+        },
+        group,
+        poses: track.poses,
+      })
+    }
+    onAddSceneObjects(built)
+    setObjectModalMode('closed')
+  }
+
+  const mismatchedObjects = trajectory.frameCount > 0
+    ? loadedObjects.filter(obj => obj.frameCount !== trajectory.frameCount)
+    : []
+
   return (
     <div style={panelStyle}>
       <h3>Files</h3>
@@ -434,10 +544,87 @@ export function LeftPanel({ onLoadTerrain, terrain, onEditTerrain, onRobotUpload
       {terrainName && (
         <div style={{ fontSize: '11px', color: '#88aacc', wordBreak: 'break-all' }}>{terrainName}</div>
       )}
+      <button onClick={() => setObjectModalMode('standalone')}>Load Object</button>
+      {trajectory.objectTrajectory && (
+        <div style={embeddedObjectNoticeStyle}>
+          <div style={{ fontSize: '11px', color: '#9cd' }}>
+            Embedded objects: {trajectory.objectTrajectory.object_names.join(', ')}
+          </div>
+          <button
+            type="button"
+            onClick={() => setObjectModalMode('embedded')}
+            style={embeddedLoadBtnStyle}
+          >
+            Load Embedded Meshes...
+          </button>
+        </div>
+      )}
+      {loadedObjects.length > 0 && (
+        <div style={objectListStyle}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: '11px', color: '#88aacc' }}>Loaded objects:</span>
+            {loadedObjects.length > 1 && (
+              <button
+                type="button"
+                onClick={onClearSceneObjects}
+                style={objectClearBtnStyle}
+                title="Remove all loaded objects"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          {loadedObjects.map(obj => (
+            <div
+              key={obj.id}
+              style={objectItemStyle}
+              title={`Object: ${obj.objectName}\nMesh: ${obj.meshName}\nTrajectory: ${obj.trajectoryName} (${obj.frameCount} frames)`}
+            >
+              <span style={objectNameStyle}>{obj.objectName} ({obj.trajectoryName})</span>
+              <button
+                type="button"
+                aria-label={`Remove ${obj.objectName}`}
+                onClick={() => onRemoveSceneObject(obj.id)}
+                style={objectRemoveBtnStyle}
+                title={`Remove ${obj.objectName} (${obj.meshName})`}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          {mismatchedObjects.length > 0 && (
+            <div style={objectWarningStyle}>
+              Frame count mismatch (robot: {trajectory.frameCount}):{' '}
+              {mismatchedObjects.map(o => `${o.objectName} (${o.frameCount})`).join(', ')}. Clamping to available frames.
+            </div>
+          )}
+        </div>
+      )}
       <button onClick={handleSaveTerrain}>Save Terrain</button>
       <button onClick={onEditTerrain}>Edit Terrain</button>
       <button onClick={() => setShowHelp(true)}>?</button>
       {showHelp && <HelpModal onClose={() => setShowHelp(false)} />}
+      {objectModalMode !== 'closed' && (
+        <LoadObjectModal
+          fileExplorerSide={fileExplorerSide}
+          embeddedSource={
+            objectModalMode === 'embedded' && trajectory.objectTrajectory
+              ? {
+                  trajectoryName: `${trajectorySourceName || 'trajectory'}.npz`,
+                  data: trajectory.objectTrajectory,
+                }
+              : null
+          }
+          initialMeshDir={
+            objectModalMode === 'embedded'
+              ? (dirNameOf(loadedTrajectories[selectedTrajectoryIndex]?.serverPath) || lastServerMeshDir)
+              : lastServerMeshDir
+          }
+          onLoadClient={handleLoadClientObject}
+          onLoadServer={handleLoadServerObject}
+          onCancel={() => setObjectModalMode('closed')}
+        />
+      )}
       {serverPicker && (
         <ServerFileModal
           title={serverPicker.title}
@@ -477,6 +664,12 @@ export function LeftPanel({ onLoadTerrain, terrain, onEditTerrain, onRobotUpload
 function baseNameOf(fileName: string): string {
   const base = fileName.split(/[\\/]/).pop() ?? fileName
   return base.replace(/\.npz$/i, '')
+}
+
+function dirNameOf(filePath?: string): string {
+  if (!filePath) return ''
+  const idx = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'))
+  return idx > 0 ? filePath.slice(0, idx) : ''
 }
 
 const panelStyle: React.CSSProperties = {
@@ -529,4 +722,82 @@ const listCornerHandleStyle: React.CSSProperties = {
   background: 'repeating-linear-gradient(-45deg, transparent 0 2px, #88aacc 2px 3.5px)',
   clipPath: 'polygon(100% 0, 100% 100%, 0 100%)',
   opacity: 0.75,
+}
+
+const objectListStyle: React.CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '4px',
+  padding: '6px',
+  background: '#2a2a4e',
+  borderRadius: '4px',
+}
+
+const objectItemStyle: React.CSSProperties = {
+  display: 'flex',
+  alignItems: 'center',
+  justifyContent: 'space-between',
+  gap: '4px',
+  padding: '2px 4px',
+  background: '#1e1e36',
+  borderRadius: '3px',
+  fontSize: '11px',
+  color: '#dde',
+}
+
+const objectNameStyle: React.CSSProperties = {
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+  minWidth: 0,
+  flex: 1,
+}
+
+const objectRemoveBtnStyle: React.CSSProperties = {
+  padding: '0 5px',
+  background: 'transparent',
+  color: '#f88',
+  border: '1px solid #554',
+  borderRadius: '3px',
+  cursor: 'pointer',
+  fontSize: '12px',
+  lineHeight: '16px',
+  flexShrink: 0,
+}
+
+const objectClearBtnStyle: React.CSSProperties = {
+  padding: '1px 5px',
+  background: '#2c2c50',
+  color: '#ccd',
+  border: '1px solid #446',
+  borderRadius: '3px',
+  cursor: 'pointer',
+  fontSize: '10px',
+}
+
+const objectWarningStyle: React.CSSProperties = {
+  fontSize: '10px',
+  color: '#f0c05a',
+  lineHeight: '1.35',
+  wordBreak: 'break-word',
+}
+
+const embeddedObjectNoticeStyle: React.CSSProperties = {
+  display: 'flex',
+  flexDirection: 'column',
+  gap: '4px',
+  padding: '6px',
+  background: '#22304a',
+  border: '1px solid #446688',
+  borderRadius: '4px',
+}
+
+const embeddedLoadBtnStyle: React.CSSProperties = {
+  padding: '3px 6px',
+  background: '#355480',
+  color: '#fff',
+  border: '1px solid #5882b8',
+  borderRadius: '3px',
+  cursor: 'pointer',
+  fontSize: '11px',
 }

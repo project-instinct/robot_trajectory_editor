@@ -358,4 +358,34 @@ describe('Trajectory', () => {
     expect(t.basePoseW[5]).toBeCloseTo(7)
     expect(Array.from(t.jointPos)).toEqual(jointsBefore)
   })
+
+  it('should preserve embedded object trajectory fields across fromJSON, clone, slice, and toJSON', () => {
+    const base = makeTrajectory(4, 2).toJSON()
+    const withObj = {
+      ...base,
+      object_names: ['crate', 'chair'],
+      object_pos_w: [
+        [[1, 2, 3], [4, 5, 6]],
+        [[1.1, 2.1, 3.1], [4.1, 5.1, 6.1]],
+        [[1.2, 2.2, 3.2], [4.2, 5.2, 6.2]],
+        [[1.3, 2.3, 3.3], [4.3, 5.3, 6.3]],
+      ],
+      object_quat_w: [
+        [[1, 0, 0, 0], [1, 0, 0, 0]],
+        [[1, 0, 0, 0], [1, 0, 0, 0]],
+        [[1, 0, 0, 0], [1, 0, 0, 0]],
+        [[1, 0, 0, 0], [1, 0, 0, 0]],
+      ],
+    }
+
+    const t = Trajectory.fromJSON(withObj)
+    expect(t.objectTrajectory?.object_names).toEqual(['crate', 'chair'])
+    expect(t.toJSON().object_pos_w).toEqual(withObj.object_pos_w)
+    expect(t.clone().toJSON().object_quat_w).toEqual(withObj.object_quat_w)
+
+    const sliced = t.slice(1, 2).toJSON()
+    expect(sliced.object_names).toEqual(['crate', 'chair'])
+    expect(sliced.object_pos_w).toEqual(withObj.object_pos_w.slice(1, 3))
+    expect(sliced.object_quat_w).toEqual(withObj.object_quat_w.slice(1, 3))
+  })
 })

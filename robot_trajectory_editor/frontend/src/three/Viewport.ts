@@ -2,6 +2,7 @@ import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import { RobotModel } from './RobotModel'
 import { DragController } from './DragController'
+import { applyObjectPoseAtPosition, disposeObjectGroup, type ObjectPose } from './SceneObject'
 
 
 export class Viewport {
@@ -12,6 +13,8 @@ export class Viewport {
   robotModel: RobotModel | null = null
   dragController: DragController
   terrainGroup: THREE.Group
+  objectsGroup: THREE.Group
+  private _sceneObjects = new Map<string, { group: THREE.Group; poses: ObjectPose[] }>()
   groundPlane: THREE.Mesh | null = null
   grid: THREE.Group
   worldAxis: THREE.AxesHelper
@@ -58,6 +61,9 @@ export class Viewport {
 
     this.terrainGroup = new THREE.Group()
     this.scene.add(this.terrainGroup)
+
+    this.objectsGroup = new THREE.Group()
+    this.scene.add(this.objectsGroup)
 
     this.addLighting()
     this.addGroundPlane()
@@ -156,6 +162,33 @@ export class Viewport {
     if (this.groundPlane) this.groundPlane.visible = !group
     if (this.grid) this.grid.visible = !group
     if (group) this.terrainGroup.add(group)
+  }
+
+  addSceneObject(id: string, group: THREE.Group, poses: ObjectPose[], frame: number): void {
+    this.removeSceneObject(id)
+    applyObjectPoseAtPosition(group, poses, frame)
+    this._sceneObjects.set(id, { group, poses })
+    this.objectsGroup.add(group)
+  }
+
+  removeSceneObject(id: string): void {
+    const existing = this._sceneObjects.get(id)
+    if (!existing) return
+    this.objectsGroup.remove(existing.group)
+    disposeObjectGroup(existing.group)
+    this._sceneObjects.delete(id)
+  }
+
+  clearSceneObjects(): void {
+    for (const id of Array.from(this._sceneObjects.keys())) {
+      this.removeSceneObject(id)
+    }
+  }
+
+  applyObjectPoses(position: number): void {
+    for (const { group, poses } of this._sceneObjects.values()) {
+      applyObjectPoseAtPosition(group, poses, position)
+    }
   }
 
   setRobotModel(model: RobotModel): void {

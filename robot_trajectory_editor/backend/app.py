@@ -10,7 +10,7 @@ import sys
 import threading
 
 from flask import Flask, request, jsonify, send_file, send_from_directory, abort
-from npz_io import parse_npz, serialize_npz
+from npz_io import parse_npz, parse_object_npz, serialize_npz
 from trajectory_optimize import TrajectoryOptimizeError, optimize_trajectory
 
 app = Flask(__name__)
@@ -298,6 +298,19 @@ def parse_trajectory_endpoint():
         return jsonify({"error": str(e)}), 400
 
 
+@app.route("/api/object/parse", methods=["POST"])
+def parse_object_trajectory_endpoint():
+    if "file" not in request.files:
+        return jsonify({"error": "No file uploaded"}), 400
+
+    file = request.files["file"]
+    try:
+        data = parse_object_npz(file.read())
+        return jsonify(data)
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
 @app.route("/api/trajectory/optimize", methods=["POST"])
 def optimize_trajectory_endpoint():
     payload = request.get_json()
@@ -525,6 +538,175 @@ def fs_save_terrain():
         return jsonify({"status": "ok", "path": target})
     except Exception as exc:
         return jsonify({"error": str(exc)}), 400
+
+
+OBJECT_MESH_EXTENSIONS = (".obj", ".stl", ".glb")
+
+
+def _resolve_object_mesh(
+    object_name: str,
+    mesh_dir: str | None,
+    mesh_paths: dict[str, str] | None,
+) -> str:
+    if mesh_paths and object_name in mesh_paths:
+        explicit = os.path.abspath(os.path.expanduser(mesh_paths[object_name].strip()))
+        if not os.path.isfile(explicit):
+            raise FileNotFoundError(f"Object mesh file not found for '{object_name}': {explicit}")
+        if not explicit.lower().endswith(OBJECT_MESH_EXTENSIONS):
+            raise ValueError(
+                f"Unsupported mesh extension for '{object_name}': {explicit} "
+                f"(expected {', '.join(OBJECT_MESH_EXTENSIONS)})"
+            )
+        return explicit
+
+    if not mesh_dir:
+        raise FileNotFoundError(
+            f"No mesh path or shared mesh directory provided to resolve object '{object_name}'."
+        )
+
+    lower_name = object_name.lower()
+    has_ext = lower_name.endswith(OBJECT_MESH_EXTENSIONS)
+    if has_ext:
+        direct = os.path.join(mesh_dir, object_name)
+        if os.path.isfile(direct):
+            return direct
+    else:
+        for ext in OBJECT_MESH_EXTENSIONS:
+            direct = os.path.join(mesh_dir, f"{object_name}{ext}")
+            if os.path.isfile(direct):
+                return direct
+
+    # Case-insensitive check in top-level directory, then deterministic recursive search.
+    ext_priority = {ext: idx for idx, ext in enumerate(OBJECT_MESH_EXTENSIONS)}
+    expected_stem = os.path.splitext(lower_name)[0] if has_ext else lower_name
+
+    def _match_in_dir(entries: list[tuple[str, str]]) -> str | None:
+        matches: list[tuple[int, str]] = []
+        for fname, full_path in entries:
+            fl = fname.lower()
+            if has_ext:
+                if fl == lower_name:
+                    matches.append((0, full_path))
+            else:
+                stem, ext = os.path.splitext(fl)
+                if stem == expected_stem and ext in ext_priority:
+                    matches.append((ext_priority[ext], full_path))
+        if not matches:
+            return None
+        matches.sort(key=lambda item: (item[0], item[1]))
+        return matches[0][1]
+
+    try:
+        top_entries = [
+            (entry.name, entry.path)
+            for entry in os.scandir(mesh_dir)
+            if entry.is_file(follow_symlinks=True)
+        ]
+    except OSError as exc:
+        raise FileNotFoundError(f"Cannot read mesh directory '{mesh_dir}': {exc}")
+
+    top_match = _match_in_dir(top_entries)
+    if top_match is not None:
+        return top_match
+
+    nested_entries: list[tuple[str, str]] = []
+    for dirpath, _dirnames, filenames in os.walk(mesh_dir):
+        if dirpath == mesh_dir:
+            continue
+        for fname in filenames:
+            nested_entries.append((fname, os.path.join(dirpath, fname)))
+    nested_match = _match_in_dir(nested_entries)
+    if nested_match is not None:
+        return nested_match
+
+    raise FileNotFoundError(
+        f"Could not find mesh for object '{object_name}' ({'/'.join(OBJECT_MESH_EXTENSIONS)}) in '{mesh_dir}'."
+    )
+
+
+@app.route("/api/fs/object/load", methods=["POST"])
+def fs_load_object():
+    denied = _require_server_explorer()
+    if denied is not None:
+        return denied
+
+    payload = request.get_json()
+    if not isinstance(payload, dict):
+        return jsonify({"error": "JSON object required"}), 400
+
+    raw_traj = payload.get("trajectory_path")
+    raw_names = payload.get("object_names")
+    raw_mesh_dir = payload.get("mesh_dir")
+    raw_mesh_paths = payload.get("mesh_paths")
+
+    mesh_dir: str | None = None
+    if isinstance(raw_mesh_dir, str) and raw_mesh_dir.strip():
+        mesh_dir = os.path.abspath(os.path.expanduser(raw_mesh_dir.strip()))
+        if not os.path.isdir(mesh_dir):
+            return jsonify({"error": f"Object mesh directory not found: {mesh_dir}"}), 404
+
+    mesh_paths: dict[str, str] = {}
+    if isinstance(raw_mesh_paths, dict):
+        for k, v in raw_mesh_paths.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                mesh_paths[k] = v.strip()
+
+    response: dict[str, object] = {}
+    if isinstance(raw_traj, str) and raw_traj.strip():
+        traj_path = os.path.abspath(os.path.expanduser(raw_traj.strip()))
+        if not os.path.isfile(traj_path):
+            return jsonify({"error": f"Object trajectory file not found: {traj_path}"}), 404
+        try:
+            with open(traj_path, "rb") as f:
+                traj_data = parse_object_npz(f.read())
+        except Exception as exc:
+            return jsonify({"error": f"Failed to parse object trajectory: {exc}"}), 400
+        object_names: list[str] = traj_data["object_names"]
+        # Default to the trajectory file's own directory so per-clip relative symlinks
+        # (<clip_dir>/<object_name>.obj -> .../object_meshes/<object_name>.obj) resolve automatically.
+        if mesh_dir is None:
+            mesh_dir = os.path.dirname(traj_path)
+        response["trajectory_path"] = traj_path
+        response["trajectory_name"] = os.path.basename(traj_path)
+        response["trajectory"] = traj_data
+    elif isinstance(raw_names, list) and len(raw_names) > 0 and all(isinstance(n, str) and n.strip() for n in raw_names):
+        object_names = [n.strip() for n in raw_names]
+    else:
+        return jsonify({"error": "Provide 'trajectory_path' (.npz) or non-empty 'object_names'"}), 400
+
+    resolved_meshes = []
+    for name in object_names:
+        try:
+            mesh_path = _resolve_object_mesh(name, mesh_dir, mesh_paths)
+        except FileNotFoundError as exc:
+            return jsonify({"error": str(exc)}), 404
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        resolved_meshes.append({
+            "object_name": name,
+            "mesh_path": mesh_path,
+            "mesh_name": os.path.basename(mesh_path),
+        })
+
+    response["meshes"] = resolved_meshes
+    return jsonify(response)
+
+
+@app.route("/api/fs/object/mesh")
+def fs_load_object_mesh():
+    denied = _require_server_explorer()
+    if denied is not None:
+        return denied
+
+    raw_path = request.args.get("path", "").strip()
+    if not raw_path:
+        return jsonify({"error": "Missing 'path' query parameter"}), 400
+    target = os.path.abspath(os.path.expanduser(raw_path))
+    if not os.path.isfile(target):
+        return jsonify({"error": f"Object mesh file not found: {target}"}), 404
+    if not target.lower().endswith(OBJECT_MESH_EXTENSIONS):
+        return jsonify({"error": f"Unsupported object mesh extension: {target}"}), 400
+    return send_file(target)
 
 
 @app.route("/api/fs/robot/select", methods=["POST"])

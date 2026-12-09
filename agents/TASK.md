@@ -19,11 +19,29 @@ This is the source code of a web-based robot trajectory editor. It allows users 
   - `base_pos_w`: a 2D np array of Size[frame_count, 3] type float32, representing the robot base position sequence in world coordinates (in x,y,z order)
   - `base_quat_w`: a 2D np array of Size[frame_count, 4] type float32, representing the robot base orientation sequence in world coordinates (in w,x,y,z order)
 
+- Load an optional unified **Object Trajectory** in `.npz` format (either embedded directly inside a `*_retargeted.npz` robot trajectory file or loaded as a standalone `.npz` file), paired with pre-scaled object mesh files (`.obj`, `.stl`, or `.glb`):
+  - All coordinates are right-handed `+X forward, +Y left, +Z up`, meters, radians, quaternions `wxyz`.
+  - Schema (`T`: frame count; `num_objects >= 1`: number of objects in the scene, `1` for single-object or `>= 1` for multi-object):
+    ```python
+    # Unified Object Trajectory (.npz, either standalone or embedded directly inside *_retargeted.npz)
+    # T: frame count; num_objects: number of objects (>= 1)
+    {
+        "framerate":     scalar float,               # Hz, aligned with trajectory
+        "object_names":  (num_objects,) str,         # unique identifier of each pre-scaled mesh (<object_name>.obj/.stl/.glb, 1:1 robot/meter scale, +Z up)
+        "object_pos_w":  (T, num_objects, 3) float,  # world-frame origin translation [x, y, z] in m (NEVER scaled downstream)
+        "object_quat_w": (T, num_objects, 4) float,  # world-frame unit quaternion (w, x, y, z)
+    }
+    ```
+  - **Pre-scaled shared meshes + per-clip relative symlinks**: Retargeting exports each pre-scaled mesh (`raw_scale * scene_scale` baked into vertices, 1:1 meters; using scale-deduplicated identifiers for variable-scale sources) once into a shared `object_meshes/` folder and places **relative symlinks** `<object_name>.obj` (or `.stl`/`.glb`) beside each clip's `*_retargeted.npz` so clips do not duplicate mesh files.
+  - World vertex transform for object `i` at frame `t`: `v_world = R(object_quat_w[t, i]) @ v_local + object_pos_w[t, i]`, in the same world coordinate system (`+X forward, +Y left, +Z up`) as the robot trajectory and terrain mesh.
+  - **Editor / Simulator rule**: Always load `<object_name>.obj/.stl/.glb` at **`1:1` (`scale = 1.0`)**, and **never** scale or modify `object_pos_w` or `object_quat_w` (post-retargeting scaling is data augmentation and out of scope).
+  - When a loaded `*_retargeted.npz` robot trajectory embeds `object_names`, `object_pos_w`, and `object_quat_w`, detect those fields cleanly, allow resolving/loading the object meshes from the clip directory (following relative symlinks) or a user-selected mesh directory / explicit mesh files, and preserve/round-trip those fields unmodified on `Save Trajectory`.
+
 ### User Interface
 
-- The editor provides a main window with a 3D visualization of the robot and its trajectory, as well as the terrain mesh if loaded.
+- The editor provides a main window with a 3D visualization of the robot and its trajectory, as well as the terrain mesh and the loaded object mesh (animated along its trajectory) if loaded.
 
-    - Show the world coordinate axis in the main 3D window, with the origin at (0,0,0) and the z-axis pointing up. Do notice that the terrain mesh must be in the same coordinate system as the robot trajectory.
+    - Show the world coordinate axis in the main 3D window, with the origin at (0,0,0) and the z-axis pointing up. Do notice that the terrain mesh and the object trajectory must be in the same coordinate system as the robot trajectory.
 
     - If no terrain mesh loaded, create a flat ground plane at z=0 for the robot to stand on.
 
@@ -44,6 +62,24 @@ This is the source code of a web-based robot trajectory editor. It allows users 
         - Only one terrain mesh can be loaded at a time. If a new terrain mesh is loaded, the previous one will be replaced.
 
         - Show the terrain file name below the "Load Terrain" button.
+
+    - A "Load Object" button opens a pop-up window for loading a unified `.npz` Object Trajectory (or resolving the embedded object trajectory of a loaded `*_retargeted.npz`) paired with pre-scaled object mesh file(s) (`.obj`, `.stl`, `.glb`) resolved by `object_names`.
+
+        - Each `object_names[i]` is resolved to `<object_name>.obj`, `<object_name>.stl`, or `<object_name>.glb` from the clip directory (following relative symlinks into shared `object_meshes/`), a user-selected shared mesh folder, or explicit mesh files. Meshes are always loaded at `1:1` (`scale = 1.0`); `object_pos_w` and `object_quat_w` are never scaled or modified.
+
+        - Clicking "Load" loads all resolved objects (`num_objects >= 1`) into the scene; clicking "Cancel" closes the window without changing the current state.
+
+        - If new object(s) are loaded, the original objects (and their trajectory data) should be kept.
+
+        - When a loaded `*_retargeted.npz` robot trajectory already embeds `object_names`, `object_pos_w`, and `object_quat_w`, display a prompt/button in the Objects section to resolve and load the embedded object meshes (defaulting to the trajectory file's own directory in server mode so relative symlinks resolve automatically), and preserve those embedded fields unmodified when saving the trajectory.
+
+        - Show the loaded object entries below the "Load Object" button, each with a `×` button to remove that object mesh (and its trajectory), plus a "Clear" control when multiple objects are loaded.
+
+        - Each object mesh is rendered in the main 3D window and its pose (`object_pos_w[:, i]`, `object_quat_w[:, i]`) updates in sync with the current timeline frame during playback, scrubbing, and frame stepping.
+
+        - Works with both `--file-explorer-side client` and `--file-explorer-side server`.
+
+        - If an object trajectory frame count does not match the loaded robot trajectory, clamp gracefully to the available object frames and display a non-blocking warning to the user.
 
     - A "Save Trajectory" button allows users to save the current trajectory to a `.npz` file. (prompt the use to select a file path)
 
@@ -188,7 +224,7 @@ This is the source code of a web-based robot trajectory editor. It allows users 
 
 - The editor should be implemented using a web framework (e.g., React, Vue.js) for the frontend and a backend server (e.g., Flask, Django) to handle file loading and saving.
 
-- Please use common libraries for 3D visualization (e.g., Three.js, Babylon.js) to render the robot and terrain in the main window.
+- Please use common libraries for 3D visualization (e.g., Three.js, Babylon.js) to render the robot, terrain, and loaded object in the main window.
 
 - The package is installable via `pip install -e .` (exposing `python -m robot_trajectory_editor.launch` and the `robot-trajectory-editor` CLI command) so it can be launched from any working directory (e.g. `conda run -n <env> --no-capture-output python -m robot_trajectory_editor.launch ...`). By default, Flask serves the built frontend (`robot_trajectory_editor/frontend/dist/`) on a single port (`--port`, default `5000`); passing `--dev` runs the Vite dev server alongside Flask. Pass `--file-explorer-side {client,server}` (default `client`) to choose whether Load/Save file dialogs open the client browser file picker or an in-page file explorer browsing the server filesystem.
 

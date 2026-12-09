@@ -36,11 +36,13 @@ export function OpsPanel({ urdfPath }: { urdfPath?: string }) {
       }
       const frame = Math.floor(position)
       if (frame !== store.currentFrame) store.setCurrentFrame(frame)
-      const robot = getViewport()?.robotModel
+      const vp = getViewport()
+      const robot = vp?.robotModel
       if (robot) {
         const pose = interpolatedFrame(playing, position)
         robot.applyFrame(pose.jointPos, pose.basePoseW, pose.baseQuatW)
       }
+      vp?.applyObjectPoses(position)
       timerRef.current = requestAnimationFrame(tick)
     }
     timerRef.current = requestAnimationFrame(tick)

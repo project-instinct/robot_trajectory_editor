@@ -1,4 +1,5 @@
 import type { TrajectoryJSON } from '../state/Trajectory'
+import type { ObjectTrajectoryNPZ } from '../three/SceneObject'
 
 const BASE = '/api'
 
@@ -243,4 +244,53 @@ export async function selectServerRobotUrdf(path: string): Promise<{ urdf_path: 
   const body = await res.json().catch(() => ({}))
   if (!res.ok) throw new Error(body.error || 'Failed to select server URDF')
   return body
+}
+
+export async function parseObjectTrajectoryFile(file: File): Promise<ObjectTrajectoryNPZ> {
+  const formData = new FormData()
+  formData.append('file', file)
+  const res = await fetch(`${BASE}/object/parse`, { method: 'POST', body: formData })
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    throw new Error(body.error || 'Failed to parse object trajectory')
+  }
+  return res.json()
+}
+
+export interface ServerResolvedObjectMesh {
+  object_name: string
+  mesh_path: string
+  mesh_name: string
+}
+
+export interface ServerObjectLoadResponse {
+  trajectory_path?: string
+  trajectory_name?: string
+  trajectory?: ObjectTrajectoryNPZ
+  meshes: ServerResolvedObjectMesh[]
+}
+
+export async function loadServerObject(request: {
+  trajectory_path?: string
+  object_names?: string[]
+  mesh_dir?: string
+  mesh_paths?: Record<string, string>
+}): Promise<ServerObjectLoadResponse> {
+  const res = await fetch(`${BASE}/fs/object/load`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  })
+  const body = await res.json().catch(() => ({}))
+  if (!res.ok) throw new Error(body.error || 'Failed to load object from server')
+  return body
+}
+
+export async function loadServerObjectMesh(path: string): Promise<string | ArrayBuffer> {
+  const res = await fetch(`${BASE}/fs/object/mesh?path=${encodeURIComponent(path)}`)
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    throw new Error(body.error || 'Failed to load object mesh from server')
+  }
+  return path.toLowerCase().endsWith('.obj') ? res.text() : res.arrayBuffer()
 }

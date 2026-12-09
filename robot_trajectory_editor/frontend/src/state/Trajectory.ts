@@ -71,12 +71,31 @@ export interface FrameState {
   baseQuatW: Float32Array
 }
 
+export interface ObjectTrajectoryData {
+  object_names: string[]
+  /** Shape (T, num_objects, 3) in world frame (meters). Never scaled downstream. */
+  object_pos_w: number[][][]
+  /** Shape (T, num_objects, 4) unit quaternions in wxyz order. */
+  object_quat_w: number[][][]
+}
+
+export function cloneObjectTrajectory(data: ObjectTrajectoryData): ObjectTrajectoryData {
+  return {
+    object_names: [...data.object_names],
+    object_pos_w: data.object_pos_w.map(frame => frame.map(p => [p[0], p[1], p[2]])),
+    object_quat_w: data.object_quat_w.map(frame => frame.map(q => [q[0], q[1], q[2], q[3]])),
+  }
+}
+
 export interface TrajectoryJSON {
   framerate: number
   joint_names: string[]
   joint_pos: number[][]
   base_pos_w: number[][]
   base_quat_w: number[][]
+  object_names?: string[]
+  object_pos_w?: number[][][]
+  object_quat_w?: number[][][]
 }
 
 export class Trajectory {
@@ -85,6 +104,7 @@ export class Trajectory {
   jointPos: Float32Array
   basePoseW: Float32Array
   baseQuatW: Float32Array
+  objectTrajectory: ObjectTrajectoryData | null
   keyframes: Set<number>
   frameCount: number
   jointCount: number
@@ -95,6 +115,7 @@ export class Trajectory {
     jointPos: Float32Array,
     basePoseW: Float32Array,
     baseQuatW: Float32Array,
+    objectTrajectory: ObjectTrajectoryData | null = null,
   ) {
     this.framerate = framerate
     this.jointNames = jointNames
@@ -106,6 +127,7 @@ export class Trajectory {
     this.jointPos = jointPos
     this.basePoseW = basePoseW
     this.baseQuatW = baseQuatW
+    this.objectTrajectory = objectTrajectory ? cloneObjectTrajectory(objectTrajectory) : null
     this.keyframes = new Set()
   }
 
@@ -122,12 +144,21 @@ export class Trajectory {
 
   static fromJSON(data: TrajectoryJSON): Trajectory {
     const jointNames = data.joint_names
+    const objectTrajectory: ObjectTrajectoryData | null =
+      data.object_names && data.object_pos_w && data.object_quat_w
+        ? {
+            object_names: data.object_names,
+            object_pos_w: data.object_pos_w,
+            object_quat_w: data.object_quat_w,
+          }
+        : null
     return new Trajectory(
       data.framerate,
       jointNames,
       new Float32Array(data.joint_pos.flat()),
       new Float32Array(data.base_pos_w.flat()),
       new Float32Array(data.base_quat_w.flat()),
+      objectTrajectory,
     )
   }
 
@@ -138,6 +169,7 @@ export class Trajectory {
       new Float32Array(this.jointPos),
       new Float32Array(this.basePoseW),
       new Float32Array(this.baseQuatW),
+      this.objectTrajectory,
     )
     copy.keyframes = new Set(this.keyframes)
     return copy
@@ -155,13 +187,20 @@ export class Trajectory {
       base_pos_w.push([this.basePoseW[f * 3], this.basePoseW[f * 3 + 1], this.basePoseW[f * 3 + 2]])
       base_quat_w.push([this.baseQuatW[f * 4], this.baseQuatW[f * 4 + 1], this.baseQuatW[f * 4 + 2], this.baseQuatW[f * 4 + 3]])
     }
-    return {
+    const json: TrajectoryJSON = {
       framerate: this.framerate,
       joint_names: this.jointNames,
       joint_pos,
       base_pos_w,
       base_quat_w,
     }
+    if (this.objectTrajectory) {
+      const obj = cloneObjectTrajectory(this.objectTrajectory)
+      json.object_names = obj.object_names
+      json.object_pos_w = obj.object_pos_w
+      json.object_quat_w = obj.object_quat_w
+    }
+    return json
   }
 
   getFrame(frame: number): FrameState {
@@ -209,7 +248,18 @@ export class Trajectory {
     const jointPos = this.jointPos.slice(s * jc, (e + 1) * jc)
     const basePoseW = this.basePoseW.slice(s * 3, (e + 1) * 3)
     const baseQuatW = this.baseQuatW.slice(s * 4, (e + 1) * 4)
-    const sliced = new Trajectory(this.framerate, [...this.jointNames], jointPos, basePoseW, baseQuatW)
+    const slicedObj: ObjectTrajectoryData | null = this.objectTrajectory && this.objectTrajectory.object_pos_w.length > s
+      ? {
+          object_names: [...this.objectTrajectory.object_names],
+          object_pos_w: this.objectTrajectory.object_pos_w
+            .slice(s, Math.min(e + 1, this.objectTrajectory.object_pos_w.length))
+            .map(frame => frame.map(p => [p[0], p[1], p[2]])),
+          object_quat_w: this.objectTrajectory.object_quat_w
+            .slice(s, Math.min(e + 1, this.objectTrajectory.object_quat_w.length))
+            .map(frame => frame.map(q => [q[0], q[1], q[2], q[3]])),
+        }
+      : null
+    const sliced = new Trajectory(this.framerate, [...this.jointNames], jointPos, basePoseW, baseQuatW, slicedObj)
     for (const f of this.keyframes) {
       if (f >= s && f <= e) sliced.keyframes.add(f - s)
     }

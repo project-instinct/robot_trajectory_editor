@@ -3,6 +3,7 @@ import * as THREE from 'three'
 import URDFLoader from 'urdf-loader'
 import { Viewport } from './three/Viewport'
 import { RobotModel } from './three/RobotModel'
+import { type LoadedSceneObject, type ObjectPose } from './three/SceneObject'
 import { setViewport } from './three/viewportContext'
 import { LeftPanel } from './components/LeftPanel'
 import { TargetPanel } from './components/TargetPanel'
@@ -19,6 +20,7 @@ function App() {
   const viewportRef = useRef<HTMLDivElement>(null)
   const viewportInstance = useRef<Viewport | null>(null)
   const [terrain, setTerrain] = useState<THREE.Group | null>(null)
+  const [loadedObjects, setLoadedObjects] = useState<LoadedSceneObject[]>([])
   const [showTerrainEditor, setShowTerrainEditor] = useState(false)
   const [urdfRelPath, setUrdfRelPath] = useState<string | undefined>(undefined)
   const [robotReloadKey, setRobotReloadKey] = useState(0)
@@ -132,10 +134,13 @@ function App() {
   // During playback the player draws the in-between pose itself.
   useEffect(() => {
     const vp = viewportInstance.current
-    if (isPlaying || !vp?.robotModel || trajectory.frameCount === 0) return
-    const frame = trajectory.getFrame(currentFrame)
-    vp.robotModel.applyFrame(frame.jointPos, frame.basePoseW, frame.baseQuatW)
-  }, [trajectory, trajectoryVersion, currentFrame, isPlaying])
+    if (isPlaying || !vp) return
+    if (vp.robotModel && trajectory.frameCount > 0) {
+      const frame = trajectory.getFrame(currentFrame)
+      vp.robotModel.applyFrame(frame.jointPos, frame.basePoseW, frame.baseQuatW)
+    }
+    vp.applyObjectPoses(currentFrame)
+  }, [trajectory, trajectoryVersion, currentFrame, isPlaying, loadedObjects])
 
   // Reflect pin state in the robot model.
   useEffect(() => {
@@ -236,6 +241,24 @@ function App() {
     viewportInstance.current?.setTerrain(group)
   }, [])
 
+  const handleAddSceneObjects = useCallback((items: { meta: LoadedSceneObject; group: THREE.Group; poses: ObjectPose[] }[]) => {
+    const frame = useStore.getState().currentFrame
+    for (const item of items) {
+      viewportInstance.current?.addSceneObject(item.meta.id, item.group, item.poses, frame)
+    }
+    setLoadedObjects(prev => [...prev, ...items.map(item => item.meta)])
+  }, [])
+
+  const handleRemoveSceneObject = useCallback((id: string) => {
+    viewportInstance.current?.removeSceneObject(id)
+    setLoadedObjects(prev => prev.filter(item => item.id !== id))
+  }, [])
+
+  const handleClearSceneObjects = useCallback(() => {
+    viewportInstance.current?.clearSceneObjects()
+    setLoadedObjects([])
+  }, [])
+
   const handleTerrainEditorClose = useCallback((modified: THREE.Group | null) => {
     setShowTerrainEditor(false)
     if (modified) {
@@ -259,6 +282,10 @@ function App() {
             onEditTerrain={() => setShowTerrainEditor(true)}
             onRobotUploaded={handleRobotUploaded}
             onTrajectoryListWidthChange={setTrajectoryListPanelWidth}
+            loadedObjects={loadedObjects}
+            onAddSceneObjects={handleAddSceneObjects}
+            onRemoveSceneObject={handleRemoveSceneObject}
+            onClearSceneObjects={handleClearSceneObjects}
           />
           <TargetPanel />
           <TransformPanel />

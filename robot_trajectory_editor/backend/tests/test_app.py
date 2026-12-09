@@ -289,3 +289,85 @@ def test_server_file_explorer_list_load_save_and_robot(tmp_path, monkeypatch):
     u_res = client.post("/api/fs/robot/select", json={"path": str(urdf_file)})
     assert u_res.status_code == 200
     assert app_module.ROBOT_URDF_PATH == str(urdf_file)
+
+    # Parse standalone object .npz via client endpoint (no object_scale)
+    import io
+    import numpy as np
+
+    obj_buf = io.BytesIO()
+    np.savez(
+        obj_buf,
+        framerate=np.array(30.0, dtype=np.float32),
+        object_names=np.array(["crate", "stool"]),
+        object_pos_w=np.array(
+            [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]],
+            dtype=np.float32,
+        ),
+        object_quat_w=np.array(
+            [[[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]],
+            dtype=np.float32,
+        ),
+    )
+    obj_npz_bytes = obj_buf.getvalue()
+    parse_res = client.post(
+        "/api/object/parse",
+        data={"file": (io.BytesIO(obj_npz_bytes), "scene_objects.npz")},
+        content_type="multipart/form-data",
+    )
+    assert parse_res.status_code == 200
+    parse_body = parse_res.get_json()
+    assert parse_body["object_names"] == ["crate", "stool"]
+    assert "object_scale" not in parse_body
+    assert parse_body["object_pos_w"] == [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]]
+
+    # Load unified .npz object trajectory via shared object_meshes/ + per-clip relative symlinks
+    mesh_dir = tmp_path / "object_meshes"
+    mesh_dir.mkdir()
+    obj_mesh = mesh_dir / "crate.obj"
+    obj_mesh.write_text("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+    stool_mesh = mesh_dir / "stool.stl"
+    stool_mesh.write_text("solid stool\nendsolid stool\n")
+
+    clip_dir = tmp_path / "clip_01"
+    clip_dir.mkdir()
+    os.symlink(os.path.relpath(obj_mesh, clip_dir), clip_dir / "crate.obj")
+    os.symlink(os.path.relpath(stool_mesh, clip_dir), clip_dir / "stool.stl")
+    obj_npz = clip_dir / "scene_objects.npz"
+    obj_npz.write_bytes(obj_npz_bytes)
+
+    # Omitting mesh_dir resolves relative symlinks from the trajectory file's own directory
+    o_res = client.post(
+        "/api/fs/object/load",
+        json={"trajectory_path": str(obj_npz)},
+    )
+    assert o_res.status_code == 200
+    o_body = o_res.get_json()
+    assert o_body["trajectory_name"] == "scene_objects.npz"
+    assert o_body["trajectory"]["object_names"] == ["crate", "stool"]
+    assert [m["mesh_name"] for m in o_body["meshes"]] == ["crate.obj", "stool.stl"]
+
+    # Fetch resolved object mesh bytes through the relative symlink via /api/fs/object/mesh
+    mesh_fetch = client.get(f"/api/fs/object/mesh?path={o_body['meshes'][0]['mesh_path']}")
+    assert mesh_fetch.status_code == 200
+    assert b"v 0 0 0" in mesh_fetch.data
+
+    # Resolve embedded object_names directly with mesh_dir + explicit override
+    alt_stool = tmp_path / "custom_stool.glb"
+    alt_stool.write_bytes(b"glTF")
+    emb_res = client.post(
+        "/api/fs/object/load",
+        json={
+            "object_names": ["crate", "stool"],
+            "mesh_dir": str(mesh_dir),
+            "mesh_paths": {"stool": str(alt_stool)},
+        },
+    )
+    assert emb_res.status_code == 200
+    assert [m["mesh_name"] for m in emb_res.get_json()["meshes"]] == ["crate.obj", "custom_stool.glb"]
+
+    # Missing object mesh returns 404
+    o_missing = client.post(
+        "/api/fs/object/load",
+        json={"object_names": ["nonexistent_obj"], "mesh_dir": str(mesh_dir)},
+    )
+    assert o_missing.status_code == 404
